@@ -49,7 +49,7 @@ If this works but the menu bar icon is missing, see [Troubleshooting](#troublesh
 
 ## How it works
 
-1. **Reads your token from the Keychain.** The `claude` CLI stores an OAuth access token under the service `Claude Code-credentials`. The app reads that same entry via the Security framework — it never asks you to log in separately.
+1. **Reads your token from the Keychain.** The `claude` CLI stores an OAuth access token under the service `Claude Code-credentials`, writing it with `/usr/bin/security`. The app reads it with that same tool, which is always on the item's access list — so no password prompt, even after the CLI refreshes the token and re-creates the item. If the token has expired, the app runs `claude auth status` once so the CLI refreshes it, then retries.
 2. **Calls the same endpoint `/status` uses:** `GET https://api.anthropic.com/api/oauth/usage` with `Authorization: Bearer <token>`.
 3. **Parses the `limits` array** from the response into labeled bars. New limit types (weekly Opus, weekly Sonnet, extra usage credits) render automatically without a code change.
 4. **Draws an `NSStatusItem`** with a compact title and builds the dropdown fresh on each open.
@@ -65,8 +65,8 @@ The username is guessed once from `~/.config/gh/hosts.yml` (the `gh` CLI's confi
 
 - **No secrets are stored in this repo or by the app.** The token is read from the Keychain at runtime and held in memory only.
 - **Nothing is sent anywhere except `api.anthropic.com` and `github.com`.** The GitHub request is an unauthenticated GET of your public profile's contribution graph; disable it with **Show GitHub Heatmap** if you'd rather it never fire. No analytics, no telemetry, no third-party services.
-- **No Screen Recording, Accessibility, or Full Disk Access needed.** The only permission is Keychain read access, which macOS may prompt for once on first launch.
-- The app is **ad-hoc signed** (`codesign -s -`) so the Keychain grant persists across launches. Re-run `./build.sh` after editing and macOS may prompt once more, since the signature changes.
+- **No Screen Recording, Accessibility, or Full Disk Access needed**, and no Keychain password prompt: the token is read through `/usr/bin/security`, which the `claude` CLI already trusts.
+- The app is **ad-hoc signed** (`codesign -s -`) so macOS will launch it; rebuilding after an edit needs no new Keychain approval.
 
 ## Troubleshooting
 

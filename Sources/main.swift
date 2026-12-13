@@ -1,5 +1,4 @@
 import AppKit
-import Security
 import ServiceManagement
 
 // MARK: - Model
@@ -103,16 +102,37 @@ struct Credentials {
     }
 }
 
+/// Runs a tool and returns its stdout, or nil if it failed or ran too long.
+func runTool(_ path: String, _ args: [String], timeout: TimeInterval = 20) -> Data? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    p.standardInput = FileHandle.nullDevice
+    // GUI apps get a bare PATH; the claude launcher may need node etc. on it.
+    var env = ProcessInfo.processInfo.environment
+    let extra = ["/opt/homebrew/bin", "/usr/local/bin", "\(NSHomeDirectory())/.local/bin"]
+    env["PATH"] = (extra + [env["PATH"] ?? "/usr/bin:/bin"]).joined(separator: ":")
+    p.environment = env
+    do { try p.run() } catch { return nil }
+    let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    killer.cancel()
+    return p.terminationStatus == 0 ? data : nil
+}
+
+/// Reads the token through `/usr/bin/security` rather than SecItemCopyMatching.
+/// The claude CLI writes this item with `security`, so that tool is always on
+/// the item's access list. Reading it directly from this app meant a password
+/// prompt every time the CLI refreshed its token and re-created the item,
+/// which wiped any "Always Allow" granted to us.
 func readCredentials() -> Credentials? {
-    let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "Claude Code-credentials",
-        kSecReturnData as String: true,
-        kSecMatchLimit as String: kSecMatchLimitOne,
-    ]
-    var item: CFTypeRef?
-    guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-          let data = item as? Data,
+    guard let data = runTool("/usr/bin/security",
+                             ["find-generic-password", "-s", "Claude Code-credentials", "-w"]),
           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { return nil }
 
@@ -126,11 +146,40 @@ func readCredentials() -> Credentials? {
     return Credentials(token: token, expiresAt: expires)
 }
 
+func claudeBinary() -> String? {
+    let home = NSHomeDirectory()
+    return ["/opt/homebrew/bin/claude", "/usr/local/bin/claude",
+            "\(home)/.local/bin/claude", "\(home)/.claude/local/claude"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+/// The access token only lives a few hours and the CLI refreshes it when it
+/// runs. If you haven't used claude lately, nudge it with a cheap command that
+/// spends no usage, so the CLI refreshes and re-saves the token itself. We
+/// never refresh it ourselves: refresh tokens rotate, and a second writer
+/// could log the CLI out.
+func nudgeCLIRefresh() {
+    guard let claude = claudeBinary() else { return }
+    _ = runTool(claude, ["auth", "status"], timeout: 30)
+}
+
 // MARK: - API
 
 func fetchUsage(completion: @escaping (FetchState) -> Void) {
-    guard let creds = readCredentials() else {
-        completion(.noAuth("No Claude Code credentials in Keychain"))
+    // Keychain reads and the CLI nudge block, so keep them off the main thread.
+    DispatchQueue.global(qos: .utility).async {
+        fetchUsage(allowNudge: true, completion: completion)
+    }
+}
+
+private func fetchUsage(allowNudge: Bool, completion: @escaping (FetchState) -> Void) {
+    var creds = readCredentials()
+    if allowNudge, creds == nil || creds!.isExpired {
+        nudgeCLIRefresh()
+        creds = readCredentials()
+    }
+    guard let creds else {
+        completion(.noAuth("No Claude Code credentials in Keychain \u{2014} run `claude` and log in"))
         return
     }
     if creds.isExpired {
@@ -152,7 +201,11 @@ func fetchUsage(completion: @escaping (FetchState) -> Void) {
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         guard let data, (200..<300).contains(status) else {
-            if status == 401 || status == 403 {
+            if status == 401, allowNudge {
+                // Token revoked or rotated early: let the CLI refresh, retry once.
+                nudgeCLIRefresh()
+                fetchUsage(allowNudge: false, completion: completion)
+            } else if status == 401 || status == 403 {
                 completion(.noAuth("Not authorized (HTTP \(status)) \u{2014} run `claude`"))
             } else if status == 429 {
                 let retry = (http?.value(forHTTPHeaderField: "Retry-After")).flatMap(TimeInterval.init)

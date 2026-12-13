@@ -30,7 +30,7 @@ PLIST
 
 swiftc -O \
   -target arm64-apple-macos13.0 \
-  -framework AppKit -framework Security -framework ServiceManagement \
+  -framework AppKit -framework ServiceManagement \
   -o "$APP/Contents/MacOS/$APP_NAME" \
   "$SRC_DIR/Sources/main.swift"
 
